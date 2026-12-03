@@ -1,0 +1,127 @@
+name: Rebuild verified GloVe benchmark
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: glove-draft-assets
+  cancel-in-progress: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TAG: glove-wikigiga-300d-bench-v1
+    steps:
+      - name: Fetch the fixed split and check its digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[] | select(.tag_name=="glove-wikigiga-300d-bench-v1" and .draft) | .id')
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          echo "RELEASE_ID=$release_id" >> "$GITHUB_ENV"
+          asset_id=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" --jq '.[] | select(.name=="glove-split-inputs.zip" and .state=="uploaded") | .id')
+          [[ "$asset_id" =~ ^[0-9]+$ ]]
+          gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" > glove-split-inputs.zip
+          echo 'af0b8256c84b4a47a8d8c30e247a215cc9333e76303058fecc57611e51ae7144  glove-split-inputs.zip' | sha256sum -c -
+          mkdir dataset
+          unzip -q glove-split-inputs.zip -d dataset
+
+      - name: Download and verify the pinned original float32 table
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=af361fab07516bda8f90f319a1afbb87c4835806
+          file=jsanzolac/glove_2024_wikigiga_300d/resolve/$revision/glove_vectors.bin
+          for host in huggingface.co huggingface.co hf-mirror.com; do
+            if curl --fail --location --silent --show-error --retry 2 --retry-all-errors --connect-timeout 15 --max-time 240 \
+               "https://$host/$file?download=1&cb=$(date +%s%N)" -o glove_vectors.bin &&
+               echo '58aa6fe97d1876f13bd7fdd025fab51c9113e8859a9c84f2c08c6a71e8d0751b  glove_vectors.bin' | sha256sum -c -; then
+              exit 0
+            fi
+          done
+          exit 1
+
+      - name: Rebuild train, database and query arrays
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv python-env
+          python-env/bin/pip -q install --only-binary=:all: numpy==2.2.6
+          python-env/bin/python - <<'PY'
+          from pathlib import Path
+          import numpy as np
+
+          root = Path("dataset")
+          source = np.memmap("glove_vectors.bin", mode="r", dtype="<f4", shape=(1291147, 300))
+          sets = [("train", "training", 32768), ("base", "database", 900000), ("query", "queries", 10000)]
+          with np.load(root / "source_ids.npz", allow_pickle=False) as splits:
+              for filename, key, count in sets:
+                  ids = splits[key]
+                  assert ids.shape == (count,) and np.issubdtype(ids.dtype, np.integer)
+                  assert ids.min() >= 0 and ids.max() < len(source)
+                  out = np.lib.format.open_memmap(root / (filename + ".npy"), mode="w+", dtype="<f4", shape=(count, 300))
+                  for start in range(0, count, 12000):
+                      end = min(start + 12000, count)
+                      out[start:end] = source[ids[start:end]]
+                  out.flush()
+                  del out
+          PY
+          (cd dataset && sha256sum -c SHA256SUMS)
+
+      - name: Pack and verify the release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import shutil
+          import zipfile
+
+          root = Path("dataset")
+          archive = Path("glove-wikigiga-300d-linux.zip")
+          manifest = root.joinpath("SHA256SUMS").read_text("ascii").splitlines()
+          digests = {line.split()[1]: line.split()[0] for line in manifest}
+          expected = ["train.npy", "base.npy", "query.npy", "source_ids.npz", "split.json", "eval_truth_top100.npz", "README.txt"]
+          assert list(digests) == expected
+          with zipfile.ZipFile(archive, "w", allowZip64=True) as dest:
+              for name in [*expected, "SHA256SUMS"]:
+                  info = zipfile.ZipInfo(name, date_time=(2026, 12, 3, 0, 0, 0))
+                  info.create_system = 3
+                  info.external_attr = 0o100644 << 16
+                  info.compress_type = zipfile.ZIP_STORED if name.endswith(".npz") else zipfile.ZIP_DEFLATED
+                  info._compresslevel = 1
+                  with (root / name).open("rb") as src, dest.open(info, "w") as output:
+                      shutil.copyfileobj(src, output, 4 * 1024 * 1024)
+          with zipfile.ZipFile(archive) as z:
+              assert z.read("SHA256SUMS") == root.joinpath("SHA256SUMS").read_bytes()
+              for name, expected_digest in digests.items():
+                  with z.open(name) as entry:
+                      assert hashlib.file_digest(entry, "sha256").hexdigest() == expected_digest
+          PY
+          sha256sum glove-wikigiga-300d-linux.zip | tee glove-linux.sha256
+
+      - name: Attach verified data to the existing draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          state=$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" --jq '[.tag_name, (.draft|tostring)] | join(" ")')
+          [[ "$state" == "$TAG true" ]]
+          for file in glove-wikigiga-300d-linux.zip glove-linux.sha256; do
+            expected=sha256:$(sha256sum "$file" | cut -d' ' -f1)
+            asset_digest() {
+              gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets" --jq ".[] | select(.name==\"$file\" and .state==\"uploaded\") | .digest"
+            }
+            if [[ "$(asset_digest)" != "$expected" ]]; then
+              gh release upload "$TAG" "$file" --repo "$GITHUB_REPOSITORY"
+            fi
+            [[ "$(asset_digest)" == "$expected" ]]
+          done
